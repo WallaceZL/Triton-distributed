@@ -1,12 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Grouped-MatMul fused with AllToAllV on the CCU engine (Ascend 950, v1).
+"""Grouped-MatMul fused with AllToAllV on the CCU engine (Ascend 950, v1.1).
 
-First generalized CCU version: the grouped GEMM, destination-major pack and
-output placement stay in Triton / torch_npu, while the result exchange uses the
-existing zero-AIV CCU ``ccu_all_to_all_single`` collective (no UDMA / aclshmem
-required).  The fp32 golden and the same-semantics torch_npu reference are
-shared with ``gmm-alltoallv-udma.py``.
+Optimized v1 path without changing the CCU library:
+  - persistent send buffer + ``index_select(out=...)`` (no per-call allocation);
+  - prebuilt ``[3, W]`` GM descriptor fed to ``ccu_all_to_all_v_gm`` (no per-call
+    split all-gather or tensor handle re-exchange);
+  - CCU writes directly into the receiver ``output`` slice (no receive buffer
+    and no final placement copy); the self segment is copied on the caller
+    stream while the CCU kernel transfers the remote segments (``async_op``).
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import importlib.util
 import os
 import pathlib
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.distributed as dist
@@ -70,9 +72,9 @@ def require_ccu_device(local_rank: int) -> None:
         )
 
 
-@dataclass(frozen=True)
+@dataclass
 class CcuPlan:
-    """Host / device tables for one route on the CCU path."""
+    """Host / device tables and persistent buffers for one route."""
 
     gemm_sizes: tuple[int, ...]
     order: torch.Tensor
@@ -80,8 +82,16 @@ class CcuPlan:
     receive_split_sizes: tuple[int, ...]
     valid_rows: int
     output_rows: int
-    num_waves: int
-    max_rows_per_wave: int
+    columns: int
+    descriptors: tuple[torch.Tensor, ...]
+    self_src_row: int
+    self_dst_row: int
+    self_rows: int
+    send_buffer: torch.Tensor | None = None
+    _cached_recv: torch.Tensor | None = field(default=None, repr=False)
+    _cached_x_list: list | None = field(default=None, repr=False)
+    _cached_weights: torch.Tensor | None = field(default=None, repr=False)
+    _cached_weight_list: list | None = field(default=None, repr=False)
 
 
 def build_ccu_plan(
@@ -93,7 +103,7 @@ def build_ccu_plan(
     columns: int = 1,
     element_bytes: int = 2,
 ) -> CcuPlan:
-    """Build GEMM splits, destination-major pack order and exchange splits."""
+    """Build GEMM splits, pack order, exchange descriptors and self-copy info."""
     ws_offsets, dst_offsets = _udma._baseline_offsets(
         token_counts, rank, world_size, experts_per_rank
     )
@@ -110,14 +120,46 @@ def build_ccu_plan(
     valid_rows = sum(int(v) for v in token_counts[rank].tolist())
     input_splits = tuple(int(v) for v in baseline_plan.input_split_sizes)
     receive_splits = tuple(int(v) for v in baseline_plan.receive_split_sizes)
-    # CCU hardware caps one write at MAX_CCU_WRITE_BYTES (256 MiB); split the
-    # exchange into waves of whole rows when a peer segment exceeds that.
-    max_rows_per_wave = max(1, MAX_CCU_WRITE_BYTES // max(1, columns * element_bytes))
+
+    # Send offsets inside the destination-major packed buffer.
+    send_offsets = [0]
+    for size in input_splits:
+        send_offsets.append(send_offsets[-1] + size)
+    # Receiver d's output segment for this rank's (writer) expert block starts
+    # at prefix over global experts < rank * experts_per_rank.
+    dst_rows = [
+        sum(int(v) for v in token_counts[d][: rank * experts_per_rank].tolist())
+        for d in range(world_size)
+    ]
+
+    row_bytes = columns * element_bytes
+    max_rows_per_wave = max(1, MAX_CCU_WRITE_BYTES // max(1, row_bytes))
     local_max = max(list(input_splits) + list(receive_splits) + [0])
     global_max = torch.tensor([local_max], dtype=torch.int64, device=device)
     if dist.is_initialized() and world_size > 1:
         dist.all_reduce(global_max, op=dist.ReduceOp.MAX)
     num_waves = max(1, triton.cdiv(int(global_max.item()), max_rows_per_wave))
+
+    descriptors = []
+    for wave in range(num_waves):
+        base = wave * max_rows_per_wave
+        src_offs, dst_offs, nbytes = [], [], []
+        for dest in range(world_size):
+            chunk = max(0, min(max_rows_per_wave, input_splits[dest] - base))
+            if dest == rank or chunk == 0:
+                src_offs.append(0)
+                dst_offs.append(0)
+                nbytes.append(0)
+            else:
+                src_offs.append((send_offsets[dest] + base) * row_bytes)
+                dst_offs.append((dst_rows[dest] + base) * row_bytes)
+                nbytes.append(chunk * row_bytes)
+        descriptors.append(
+            torch.tensor([src_offs, dst_offs, nbytes], dtype=torch.int64)
+            .contiguous()
+            .to(device)
+        )
+
     return CcuPlan(
         gemm_sizes=baseline_plan.gemm_sizes,
         order=order.to(device),
@@ -125,70 +167,12 @@ def build_ccu_plan(
         receive_split_sizes=receive_splits,
         valid_rows=valid_rows,
         output_rows=world_size * valid_rows,
-        num_waves=num_waves,
-        max_rows_per_wave=max_rows_per_wave,
+        columns=columns,
+        descriptors=tuple(descriptors),
+        self_src_row=send_offsets[rank],
+        self_dst_row=dst_rows[rank],
+        self_rows=input_splits[rank],
     )
-
-
-def _ccu_all_to_all_chunked(
-    incoming: torch.Tensor,
-    send_buf: torch.Tensor,
-    input_splits: tuple[int, ...],
-    output_splits: tuple[int, ...],
-    num_waves: int,
-    max_rows_per_wave: int,
-    columns: int,
-) -> None:
-    """Variable-split CCU AllToAll, split into <= MAX_CCU_WRITE_BYTES waves."""
-    if num_waves <= 1:
-        ccu.ccu_all_to_all_single(
-            incoming,
-            send_buf,
-            output_split_sizes=list(output_splits),
-            input_split_sizes=list(input_splits),
-        )
-        return
-    in_offsets = [0]
-    for size in input_splits:
-        in_offsets.append(in_offsets[-1] + size)
-    out_offsets = [0]
-    for size in output_splits:
-        out_offsets.append(out_offsets[-1] + size)
-    for wave in range(num_waves):
-        base = wave * max_rows_per_wave
-        wave_in = [
-            max(0, min(max_rows_per_wave, size - base)) for size in input_splits
-        ]
-        wave_out = [
-            max(0, min(max_rows_per_wave, size - base)) for size in output_splits
-        ]
-        parts = [
-            send_buf[in_offsets[p] + base:in_offsets[p] + base + count]
-            for p, count in enumerate(wave_in)
-            if count
-        ]
-        if parts:
-            wave_send = torch.cat(parts, dim=0)
-        else:
-            wave_send = torch.empty(
-                (1, columns), dtype=send_buf.dtype, device=send_buf.device
-            )
-        total_recv = sum(wave_out)
-        wave_recv = torch.empty(
-            (max(1, total_recv), columns), dtype=incoming.dtype, device=incoming.device
-        )
-        ccu.ccu_all_to_all_single(
-            wave_recv,
-            wave_send,
-            output_split_sizes=wave_out,
-            input_split_sizes=wave_in,
-        )
-        recv_cursor = 0
-        for p, count in enumerate(wave_out):
-            if count:
-                dst = out_offsets[p] + base
-                incoming[dst:dst + count].copy_(wave_recv[recv_cursor:recv_cursor + count])
-                recv_cursor += count
 
 
 def gmm_alltoallv_ccu(
@@ -197,42 +181,55 @@ def gmm_alltoallv_ccu(
     output: torch.Tensor,
     plan: CcuPlan,
 ) -> torch.Tensor:
-    """GMM -> destination-major pack -> CCU AllToAll -> output placement."""
-    # 1) Grouped GEMM over local experts (same call as the torch_npu baseline).
-    x_list = list(receive_buffer.split(plan.gemm_sizes, dim=0))
-    weight_list = list(weights.unbind(0))
+    """GMM -> destination-major pack -> direct-to-output CCU AllToAllV."""
+    # Cache the split/unbind views across repeated calls with the same tensors.
+    if plan._cached_recv is not receive_buffer:
+        plan._cached_recv = receive_buffer
+        plan._cached_x_list = list(receive_buffer.split(plan.gemm_sizes, dim=0))
+    if plan._cached_weights is not weights:
+        plan._cached_weights = weights
+        plan._cached_weight_list = list(weights.unbind(0))
+
+    # 1) Grouped GEMM over local experts.
     local_result = torch_npu.npu_grouped_matmul(
-        x=x_list, weight=weight_list, group_type=0, split_item=2
+        x=plan._cached_x_list,
+        weight=plan._cached_weight_list,
+        group_type=0,
+        split_item=2,
     )[0]
 
-    # 2) Pack expert-major GMM rows into destination-major send order.
-    packed = torch.index_select(local_result, 0, plan.order)
+    # 2) Pack expert-major rows into destination-major order into a persistent
+    #    send buffer (no per-call allocation).
     total_send = sum(plan.input_split_sizes)
-    total_recv = sum(plan.receive_split_sizes)
+    if plan.send_buffer is None or plan.send_buffer.device != output.device:
+        plan.send_buffer = torch.empty(
+            (max(1, total_send), plan.columns),
+            dtype=output.dtype,
+            device=output.device,
+        )
+    send_buf = plan.send_buffer
+    if total_send:
+        torch.index_select(
+            local_result, 0, plan.order, out=send_buf[:total_send]
+        )
 
-    # 3) Zero-AIV CCU variable-split AllToAll.  Keep at least one row so the
-    #    tensor always has a valid storage pointer / row size on empty routes.
-    num_cols = output.shape[1]
-    if total_send == 0:
-        send_buf = torch.empty((1, num_cols), dtype=packed.dtype, device=packed.device)
-    else:
-        send_buf = packed
-    incoming = torch.empty(
-        (max(1, total_recv), num_cols), dtype=output.dtype, device=output.device
-    )
-    _ccu_all_to_all_chunked(
-        incoming,
-        send_buf,
-        plan.input_split_sizes,
-        plan.receive_split_sizes,
-        plan.num_waves,
-        plan.max_rows_per_wave,
-        num_cols,
-    )
+    # 3) Zero-AIV CCU AllToAllV writing remote segments straight into output.
+    works = [
+        ccu.ccu_all_to_all_v_gm(output, send_buf, desc, async_op=True)
+        for desc in plan.descriptors
+    ]
 
-    # 4) Place received rows at the start of the padded output.
-    if total_recv:
-        output[:total_recv].copy_(incoming[:total_recv])
+    # 4) Copy the local self segment on the caller stream while CCU transmits
+    #    the remote segments.
+    if plan.self_rows:
+        dst = plan.self_dst_row
+        src = plan.self_src_row
+        output[dst:dst + plan.self_rows].copy_(
+            send_buf[src:src + plan.self_rows]
+        )
+
+    if works and works[-1] is not None:
+        works[-1].wait()
     return output
 
 

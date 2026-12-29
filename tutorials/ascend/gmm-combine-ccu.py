@@ -23,7 +23,7 @@ import importlib.util
 import os
 import pathlib
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 import torch
@@ -113,7 +113,7 @@ def _scatter_reduce_kernel(
 
 @dataclass
 class CombineCcuPlan:
-    """Precomputed host / device tables for one combine case."""
+    """Precomputed host / device tables and persistent buffers for one case."""
 
     expert_counts: tuple[int, ...]
     order: torch.Tensor
@@ -122,8 +122,16 @@ class CombineCcuPlan:
     weights_t: torch.Tensor
     total_send: int
     total_recv: int
-    num_waves: int
-    max_rows_per_wave: int
+    columns: int
+    descriptors: tuple[torch.Tensor, ...]
+    self_src_row: int
+    self_dst_row: int
+    self_rows: int
+    packed_buffer: torch.Tensor | None = None
+    combined_buffer: torch.Tensor | None = None
+    _cached_x: torch.Tensor | None = field(default=None, repr=False)
+    _cached_x_list: list | None = field(default=None, repr=False)
+    _cached_weight_list: list | None = field(default=None, repr=False)
 
 
 def build_combine_plan(
@@ -166,12 +174,52 @@ def build_combine_plan(
     device = weighted_silu_output.device
     columns = fc2_weight.shape[1]
     element_bytes = weighted_silu_output.element_size()
-    max_rows_per_wave = max(1, MAX_CCU_WRITE_BYTES // max(1, columns * element_bytes))
+    rank = dist.get_rank() if dist.is_initialized() else 0
+
+    # Receiver d's combined buffer orders chunks by sender rank; this rank's
+    # (writer) chunk starts after all chunks from lower-ranked senders.
+    gathered_splits = [torch.empty_like(splits) for _ in range(world_size)]
+    if dist.is_initialized() and world_size > 1:
+        dist.all_gather(gathered_splits, splits.contiguous())
+    else:
+        gathered_splits = [splits]
+    all_splits = [
+        g.detach().cpu().to(torch.int64).view(world_size, num_local_experts)
+        for g in gathered_splits
+    ]
+    dst_rows = [int(all_splits[d][:rank].sum().item()) for d in range(world_size)]
+
+    send_offsets = [0]
+    for size in input_split_sizes:
+        send_offsets.append(send_offsets[-1] + size)
+    row_bytes = columns * element_bytes
+    max_rows_per_wave = max(1, MAX_CCU_WRITE_BYTES // max(1, row_bytes))
     local_max = max(input_split_sizes + output_split_sizes + [0])
     global_max = torch.tensor([local_max], dtype=torch.int64, device=device)
     if dist.is_initialized() and world_size > 1:
         dist.all_reduce(global_max, op=dist.ReduceOp.MAX)
     num_waves = max(1, triton.cdiv(int(global_max.item()), max_rows_per_wave))
+
+    descriptors = []
+    for wave in range(num_waves):
+        base = wave * max_rows_per_wave
+        src_offs, dst_offs, nbytes = [], [], []
+        for dest in range(world_size):
+            chunk = max(0, min(max_rows_per_wave, input_split_sizes[dest] - base))
+            if dest == rank or chunk == 0:
+                src_offs.append(0)
+                dst_offs.append(0)
+                nbytes.append(0)
+            else:
+                src_offs.append((send_offsets[dest] + base) * row_bytes)
+                dst_offs.append((dst_rows[dest] + base) * row_bytes)
+                nbytes.append(chunk * row_bytes)
+        descriptors.append(
+            torch.tensor([src_offs, dst_offs, nbytes], dtype=torch.int64)
+            .contiguous()
+            .to(device)
+        )
+
     return CombineCcuPlan(
         expert_counts=tuple(expert_counts),
         order=order.to(device),
@@ -180,70 +228,12 @@ def build_combine_plan(
         weights_t=fc2_weight.transpose(1, 2).contiguous(),
         total_send=sum(input_split_sizes),
         total_recv=sum(output_split_sizes),
-        num_waves=num_waves,
-        max_rows_per_wave=max_rows_per_wave,
+        columns=columns,
+        descriptors=tuple(descriptors),
+        self_src_row=send_offsets[rank],
+        self_dst_row=dst_rows[rank],
+        self_rows=input_split_sizes[rank],
     )
-
-
-def _ccu_all_to_all_chunked(
-    incoming: torch.Tensor,
-    send_buf: torch.Tensor,
-    input_splits: tuple[int, ...],
-    output_splits: tuple[int, ...],
-    num_waves: int,
-    max_rows_per_wave: int,
-    columns: int,
-) -> None:
-    """Variable-split CCU AllToAll, split into <= MAX_CCU_WRITE_BYTES waves."""
-    if num_waves <= 1:
-        ccu.ccu_all_to_all_single(
-            incoming,
-            send_buf,
-            output_split_sizes=list(output_splits),
-            input_split_sizes=list(input_splits),
-        )
-        return
-    in_offsets = [0]
-    for size in input_splits:
-        in_offsets.append(in_offsets[-1] + size)
-    out_offsets = [0]
-    for size in output_splits:
-        out_offsets.append(out_offsets[-1] + size)
-    for wave in range(num_waves):
-        base = wave * max_rows_per_wave
-        wave_in = [
-            max(0, min(max_rows_per_wave, size - base)) for size in input_splits
-        ]
-        wave_out = [
-            max(0, min(max_rows_per_wave, size - base)) for size in output_splits
-        ]
-        parts = [
-            send_buf[in_offsets[p] + base:in_offsets[p] + base + count]
-            for p, count in enumerate(wave_in)
-            if count
-        ]
-        if parts:
-            wave_send = torch.cat(parts, dim=0)
-        else:
-            wave_send = torch.empty(
-                (1, columns), dtype=send_buf.dtype, device=send_buf.device
-            )
-        total_recv = sum(wave_out)
-        wave_recv = torch.empty(
-            (max(1, total_recv), columns), dtype=incoming.dtype, device=incoming.device
-        )
-        ccu.ccu_all_to_all_single(
-            wave_recv,
-            wave_send,
-            output_split_sizes=wave_out,
-            input_split_sizes=wave_in,
-        )
-        recv_cursor = 0
-        for p, count in enumerate(wave_out):
-            if count:
-                dst = out_offsets[p] + base
-                incoming[dst:dst + count].copy_(wave_recv[recv_cursor:recv_cursor + count])
-                recv_cursor += count
 
 
 def launch_combine_ccu(
@@ -254,44 +244,65 @@ def launch_combine_ccu(
     start_idx: int,
     end_idx: int,
 ) -> torch.Tensor:
-    """GMM -> source-major pack -> CCU AllToAll -> scatter-reduce."""
+    """GMM -> source-major pack -> direct-to-combined CCU AllToAll -> reduce."""
+    # Cache the per-expert input/weight views across repeated calls.
+    if plan._cached_x is not weighted_silu_output:
+        plan._cached_x = weighted_silu_output
+        x_list = []
+        offset = 0
+        for count in plan.expert_counts:
+            if count:
+                x_list.append(weighted_silu_output[offset:offset + count])
+            offset += count
+        plan._cached_x_list = x_list
+        plan._cached_weight_list = [
+            plan.weights_t[expert]
+            for expert, count in enumerate(plan.expert_counts)
+            if count
+        ]
+
     # 1) Grouped GEMM: x @ w[e]^T over the local experts.
-    x_list = []
-    weight_list = []
-    offset = 0
-    for expert, count in enumerate(plan.expert_counts):
-        if count:
-            x_list.append(weighted_silu_output[offset:offset + count])
-            weight_list.append(plan.weights_t[expert])
-        offset += count
-    if x_list:
+    if plan._cached_x_list:
         local_result = torch_npu.npu_grouped_matmul(
-            x=x_list, weight=weight_list, group_type=0, split_item=2
+            x=plan._cached_x_list,
+            weight=plan._cached_weight_list,
+            group_type=0,
+            split_item=2,
         )[0]
     else:
-        local_result = weighted_silu_output.new_empty((0, plan.weights_t.shape[2]))
+        local_result = weighted_silu_output.new_empty((0, plan.columns))
 
-    # 2) Source-major pack of the expert-major GMM output.
-    packed = torch.index_select(local_result, 0, plan.order)
-
-    # 3) Zero-AIV CCU variable-split AllToAll back to the source ranks.
+    # 2) Source-major pack into a persistent send buffer.
     hidden = output.shape[1]
-    if plan.total_send == 0:
-        send_buf = torch.empty((1, hidden), dtype=packed.dtype, device=packed.device)
-    else:
-        send_buf = packed
-    incoming = torch.empty(
-        (max(1, plan.total_recv), hidden), dtype=output.dtype, device=output.device
-    )
-    _ccu_all_to_all_chunked(
-        incoming,
-        send_buf,
-        plan.input_split_sizes,
-        plan.output_split_sizes,
-        plan.num_waves,
-        plan.max_rows_per_wave,
-        hidden,
-    )
+    if plan.packed_buffer is None or plan.packed_buffer.device != output.device:
+        plan.packed_buffer = torch.empty(
+            (max(1, plan.total_send), hidden), dtype=output.dtype, device=output.device
+        )
+        plan.combined_buffer = torch.empty(
+            (max(1, plan.total_recv), hidden),
+            dtype=output.dtype,
+            device=output.device,
+        )
+    packed = plan.packed_buffer
+    combined = plan.combined_buffer
+    if plan.total_send:
+        torch.index_select(local_result, 0, plan.order, out=packed[:plan.total_send])
+
+    # 3) Zero-AIV CCU AllToAll writing remote chunks directly into combined.
+    works = [
+        ccu.ccu_all_to_all_v_gm(combined, packed, desc, async_op=True)
+        for desc in plan.descriptors
+    ]
+
+    # 4) Copy the local self chunk while CCU transfers the remote chunks.
+    if plan.self_rows:
+        dst = plan.self_dst_row
+        src = plan.self_src_row
+        combined[dst:dst + plan.self_rows].copy_(
+            packed[src:src + plan.self_rows]
+        )
+    if works and works[-1] is not None:
+        works[-1].wait()
 
     # 4) Scatter-reduce topk routes into the token output.
     tokens, topk = scatter_index.shape
@@ -300,7 +311,7 @@ def launch_combine_ccu(
         bt, bh = 8, 256
         grid = (triton.cdiv(tokens, bt) * triton.cdiv(hidden, bh),)
         _scatter_reduce_kernel[grid](
-            incoming,
+            combined,
             scatter_index,
             output,
             tokens,
