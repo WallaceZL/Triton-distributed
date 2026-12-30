@@ -1,14 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Grouped-MatMul fused with AllToAllV on the CCU engine (Ascend 950, v1.1).
+"""Grouped-MatMul fused with AllToAllV on the CCU engine (Ascend 950, v1.2).
 
-Optimized v1 path without changing the CCU library:
-  - persistent send buffer + ``index_select(out=...)`` (no per-call allocation);
-  - prebuilt ``[3, W]`` GM descriptor fed to ``ccu_all_to_all_v_gm`` (no per-call
-    split all-gather or tensor handle re-exchange);
-  - CCU writes directly into the receiver ``output`` slice (no receive buffer
-    and no final placement copy); the self segment is copied on the caller
-    stream while the CCU kernel transfers the remote segments (``async_op``).
+Optimized operator-layer path without changing the CCU library:
+  - persistent send buffers + ``index_select(out=...)``;
+  - prebuilt ``[3, W]`` GM descriptors fed to ``ccu_all_to_all_v_gm``;
+  - CCU writes directly into the receiver ``output`` slice; self segments are
+    copied on the control stream while CCU transfers remote segments;
+  - for large payloads the local experts are split into chunks: grouped GEMM
+    chunks run on a compute stream while pack + CCU transfer of earlier chunks
+    run on a control stream (two-stream compute/communication pipeline).
 """
 
 from __future__ import annotations
@@ -23,9 +24,10 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 import triton
+import triton.language as tl
 
 import triton.language.extra.ccu as ccu
-from triton.language.extra.ccu import CcuContext, MAX_CCU_WRITE_BYTES
+from triton.language.extra.ccu import CcuContext, CcuPipelinedMailbox, MAX_CCU_WRITE_BYTES
 
 
 def _load_sibling(name: str):
@@ -58,6 +60,10 @@ _baseline_offsets = _udma._baseline_offsets
 build_baseline_plan = _udma.build_baseline_plan
 baseline_output = _udma.baseline_output
 
+# Chunked two-stream pipeline thresholds (global send bytes).
+_PIPELINE_2_CHUNKS_BYTES = 8 * 1024 * 1024
+_PIPELINE_4_CHUNKS_BYTES = 64 * 1024 * 1024
+
 
 def require_ccu_device(local_rank: int) -> None:
     """Reject non-950 systems instead of silently running an unsupported path."""
@@ -70,6 +76,43 @@ def require_ccu_device(local_rank: int) -> None:
             "GMM-AllToAllV CCU requires Ascend 950; detected "
             f"{name or 'an unknown SoC'}."
         )
+
+
+@triton.jit(do_not_specialize=["epoch"])
+def _publish_mailbox_chunk_kernel(
+    ctrl,
+    meta,
+    epoch,
+    RANK: tl.constexpr,
+    R: tl.constexpr,
+    READY_BASE_WORD: tl.constexpr,
+):
+    """Publish this chunk's per-peer CCU put descriptors and wake the mailbox."""
+    for dest in tl.static_range(0, R):
+        if dest != RANK:
+            src_off = tl.load(meta + dest)
+            dst_off = tl.load(meta + R + dest)
+            nbytes = tl.load(meta + 2 * R + dest)
+            ccu.putmem_nbi(
+                ctrl, dst_off, src_off, nbytes, dest, RANK, R, SLOT=0
+            )
+    ccu.commit(ctrl, epoch, READY_BASE_WORD=READY_BASE_WORD, SLOTS=1)
+
+
+@dataclass
+class A2AChunk:
+    """One expert chunk of the two-stream pipeline."""
+
+    e0: int
+    e1: int
+    order: torch.Tensor
+    descriptors: tuple[torch.Tensor, ...]
+    total_send: int
+    self_src_row: int
+    self_dst_row: int
+    self_rows: int
+    packed_base_row: int = 0
+    send_buffer: torch.Tensor | None = None
 
 
 @dataclass
@@ -87,11 +130,48 @@ class CcuPlan:
     self_src_row: int
     self_dst_row: int
     self_rows: int
+    chunks: tuple[A2AChunk, ...] = ()
     send_buffer: torch.Tensor | None = None
     _cached_recv: torch.Tensor | None = field(default=None, repr=False)
     _cached_x_list: list | None = field(default=None, repr=False)
     _cached_weights: torch.Tensor | None = field(default=None, repr=False)
     _cached_weight_list: list | None = field(default=None, repr=False)
+    _compute_stream: object = field(default=None, repr=False)
+    _start_event: object = field(default=None, repr=False)
+    _gmm_events: list | None = field(default=None, repr=False)
+    _mailbox: object = field(default=None, repr=False)
+    _mailbox_output: object = field(default=None, repr=False)
+    _mailbox_calls: int = field(default=0, repr=False)
+
+
+def _build_descriptor(
+    rank: int,
+    world_size: int,
+    send_splits: list[int],
+    dst_dst_rows: list[int],
+    row_bytes: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build a single-wave ``[3, W]`` GM descriptor tensor."""
+    send_offsets = [0]
+    for size in send_splits:
+        send_offsets.append(send_offsets[-1] + size)
+    src_offs, dst_offs, nbytes = [], [], []
+    for dest in range(world_size):
+        count = send_splits[dest]
+        if dest == rank or count == 0:
+            src_offs.append(0)
+            dst_offs.append(0)
+            nbytes.append(0)
+        else:
+            src_offs.append(send_offsets[dest] * row_bytes)
+            dst_offs.append(dst_dst_rows[dest] * row_bytes)
+            nbytes.append(count * row_bytes)
+    return (
+        torch.tensor([src_offs, dst_offs, nbytes], dtype=torch.int64)
+        .contiguous()
+        .to(device)
+    )
 
 
 def build_ccu_plan(
@@ -103,7 +183,7 @@ def build_ccu_plan(
     columns: int = 1,
     element_bytes: int = 2,
 ) -> CcuPlan:
-    """Build GEMM splits, pack order, exchange descriptors and self-copy info."""
+    """Build GEMM splits, pack order, descriptors and pipeline chunk tables."""
     ws_offsets, dst_offsets = _udma._baseline_offsets(
         token_counts, rank, world_size, experts_per_rank
     )
@@ -121,24 +201,25 @@ def build_ccu_plan(
     input_splits = tuple(int(v) for v in baseline_plan.input_split_sizes)
     receive_splits = tuple(int(v) for v in baseline_plan.receive_split_sizes)
 
-    # Send offsets inside the destination-major packed buffer.
+    row_bytes = columns * element_bytes
+    max_rows_per_wave = max(1, MAX_CCU_WRITE_BYTES // max(1, row_bytes))
     send_offsets = [0]
     for size in input_splits:
         send_offsets.append(send_offsets[-1] + size)
-    # Receiver d's output segment for this rank's (writer) expert block starts
-    # at prefix over global experts < rank * experts_per_rank.
     dst_rows = [
         sum(int(v) for v in token_counts[d][: rank * experts_per_rank].tolist())
         for d in range(world_size)
     ]
-
-    row_bytes = columns * element_bytes
-    max_rows_per_wave = max(1, MAX_CCU_WRITE_BYTES // max(1, row_bytes))
+    local_send_rows = sum(input_splits)
     local_max = max(list(input_splits) + list(receive_splits) + [0])
-    global_max = torch.tensor([local_max], dtype=torch.int64, device=device)
+    global_max_rows = torch.tensor([local_max], dtype=torch.int64, device=device)
+    global_max_bytes = torch.tensor(
+        [local_send_rows * row_bytes], dtype=torch.int64, device=device
+    )
     if dist.is_initialized() and world_size > 1:
-        dist.all_reduce(global_max, op=dist.ReduceOp.MAX)
-    num_waves = max(1, triton.cdiv(int(global_max.item()), max_rows_per_wave))
+        dist.all_reduce(global_max_rows, op=dist.ReduceOp.MAX)
+        dist.all_reduce(global_max_bytes, op=dist.ReduceOp.MAX)
+    num_waves = max(1, triton.cdiv(int(global_max_rows.item()), max_rows_per_wave))
 
     descriptors = []
     for wave in range(num_waves):
@@ -160,6 +241,115 @@ def build_ccu_plan(
             .to(device)
         )
 
+    # Build expert chunks for the two-stream compute/communication pipeline.
+    # Every rank must use the same chunk count because each CCU launch executes
+    # a cross-peer barrier.
+    global_bytes = int(global_max_bytes.item())
+    wanted_chunks = 1
+    if global_bytes >= _PIPELINE_4_CHUNKS_BYTES:
+        wanted_chunks = 4
+    elif global_bytes >= _PIPELINE_2_CHUNKS_BYTES:
+        wanted_chunks = 2
+    num_chunks = min(wanted_chunks, experts_per_rank)
+    chunks: list[A2AChunk] = []
+    chunk_packed_base = 0
+    if num_chunks > 1:
+        base_expert = rank * experts_per_rank
+        expert_rows = [
+            sum(int(token_counts[s][base_expert + le].item()) for s in range(world_size))
+            for le in range(experts_per_rank)
+        ]
+        expert_offsets = [0]
+        for rows in expert_rows:
+            expert_offsets.append(expert_offsets[-1] + rows)
+        for chunk_index in range(num_chunks):
+            e0 = chunk_index * experts_per_rank // num_chunks
+            e1 = (chunk_index + 1) * experts_per_rank // num_chunks
+            chunk_offsets = [0]
+            for le in range(e0, e1):
+                chunk_offsets.append(chunk_offsets[-1] + expert_rows[le])
+            segs = []
+            for dest in range(world_size):
+                for offset_idx, le in enumerate(range(e0, e1)):
+                    global_le = base_expert + le
+                    source_start = sum(
+                        int(token_counts[s][global_le].item())
+                        for s in range(dest)
+                    )
+                    count = int(token_counts[dest][global_le].item())
+                    if count:
+                        start = chunk_offsets[offset_idx] + source_start
+                        segs.append(
+                            torch.arange(start, start + count, dtype=torch.int64)
+                        )
+            chunk_order = (
+                torch.cat(segs) if segs else torch.empty(0, dtype=torch.int64)
+            )
+            chunk_splits = [
+                sum(
+                    int(token_counts[dest][base_expert + le].item())
+                    for le in range(e0, e1)
+                )
+                for dest in range(world_size)
+            ]
+            prefix_before_e0 = [
+                sum(
+                    int(token_counts[dest][base_expert + le].item())
+                    for le in range(e0)
+                )
+                for dest in range(world_size)
+            ]
+            chunk_dst_rows = [
+                dst_rows[dest] + prefix_before_e0[dest]
+                for dest in range(world_size)
+            ]
+            chunk_send_offsets = [0]
+            for size in chunk_splits:
+                chunk_send_offsets.append(chunk_send_offsets[-1] + size)
+            if any(size > max_rows_per_wave for size in chunk_splits):
+                chunks = []
+                break
+            src_offs, dst_offs, nbytes = [], [], []
+            for dest in range(world_size):
+                count = chunk_splits[dest]
+                if dest == rank or count == 0:
+                    src_offs.append(0)
+                    dst_offs.append(0)
+                    nbytes.append(0)
+                else:
+                    src_offs.append(
+                        (chunk_packed_base + chunk_send_offsets[dest]) * row_bytes
+                    )
+                    dst_offs.append(chunk_dst_rows[dest] * row_bytes)
+                    nbytes.append(count * row_bytes)
+            desc = (
+                torch.tensor([src_offs, dst_offs, nbytes], dtype=torch.int64)
+                .contiguous()
+                .to(device)
+            )
+            chunks.append(
+                A2AChunk(
+                    e0=e0,
+                    e1=e1,
+                    order=chunk_order.to(device),
+                    descriptors=(desc,),
+                    total_send=sum(chunk_splits),
+                    self_src_row=chunk_send_offsets[rank],
+                    self_dst_row=chunk_dst_rows[rank],
+                    self_rows=chunk_splits[rank],
+                    packed_base_row=chunk_packed_base,
+                )
+            )
+            chunk_packed_base += sum(chunk_splits)
+
+    if dist.is_initialized() and world_size > 1:
+        chunk_flag = torch.tensor(
+            [1 if len(chunks) > 1 else 0], dtype=torch.int64, device=device
+        )
+        dist.all_reduce(chunk_flag, op=dist.ReduceOp.MIN)
+        if int(chunk_flag.item()) == 0:
+            chunks = []
+
     return CcuPlan(
         gemm_sizes=baseline_plan.gemm_sizes,
         order=order.to(device),
@@ -172,7 +362,130 @@ def build_ccu_plan(
         self_src_row=send_offsets[rank],
         self_dst_row=dst_rows[rank],
         self_rows=input_splits[rank],
+        chunks=tuple(chunks),
     )
+
+
+def _ensure_views(
+    plan: CcuPlan, receive_buffer: torch.Tensor, weights: torch.Tensor
+) -> None:
+    if plan._cached_recv is not receive_buffer:
+        plan._cached_recv = receive_buffer
+        plan._cached_x_list = list(receive_buffer.split(plan.gemm_sizes, dim=0))
+    if plan._cached_weights is not weights:
+        plan._cached_weights = weights
+        plan._cached_weight_list = list(weights.unbind(0))
+
+
+def _ensure_buffers(plan: CcuPlan, output: torch.Tensor) -> None:
+    if plan.send_buffer is None or plan.send_buffer.device != output.device:
+        plan.send_buffer = torch.empty(
+            (max(1, sum(plan.input_split_sizes)), plan.columns),
+            dtype=output.dtype,
+            device=output.device,
+        )
+
+
+def _ensure_streams(plan: CcuPlan) -> None:
+    if plan._compute_stream is not None:
+        return
+    device = torch.device("npu", torch.npu.current_device())
+    plan._compute_stream = torch.npu.Stream(device=device)
+    plan._start_event = torch.npu.Event()
+    plan._gmm_events = [torch.npu.Event() for _ in plan.chunks]
+
+
+def _run_pipelined(
+    plan: CcuPlan,
+    receive_buffer: torch.Tensor,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    caller_stream = torch.npu.current_stream()
+    _ensure_streams(plan)
+    compute_stream = plan._compute_stream
+    packed = plan.send_buffer
+    num_chunks = len(plan.chunks)
+
+    if plan._mailbox is None or plan._mailbox_output is not output:
+        if plan._mailbox is not None:
+            torch.npu.synchronize()
+        plan._mailbox = CcuPipelinedMailbox(
+            CcuContext.get(),
+            packed,
+            output,
+            num_local_slots=1,
+            num_stages=2 * num_chunks,
+            stages_per_launch=num_chunks,
+            sync_on_start=False,
+            sync_on_complete=True,
+            num_channels=1,
+        )
+        plan._mailbox_output = output
+
+    call_idx = plan._mailbox_calls
+    base_stage = (call_idx & 1) * num_chunks
+    epoch = call_idx + 1
+    work = None
+    if call_idx > 0:
+        work = plan._mailbox.prelaunch(base_stage, flush_host_queue=False)
+
+    plan._start_event.record(caller_stream)
+    compute_stream.wait_event(plan._start_event)
+
+    results = []
+    with torch.npu.stream(compute_stream):
+        for index, chunk in enumerate(plan.chunks):
+            x_part = plan._cached_x_list[chunk.e0:chunk.e1]
+            w_part = plan._cached_weight_list[chunk.e0:chunk.e1]
+            if chunk.total_send:
+                if len(x_part) == 1:
+                    result = torch.matmul(x_part[0], w_part[0])
+                else:
+                    result = torch_npu.npu_grouped_matmul(
+                        x=x_part, weight=w_part, group_type=0, split_item=2
+                    )[0]
+            else:
+                result = receive_buffer.new_empty((0, plan.columns))
+            results.append(result)
+            plan._gmm_events[index].record(compute_stream)
+
+    ctx = CcuContext.get()
+    ranksize = ctx.world_size
+    rank = ctx.rank
+    prepare_base_word = plan._mailbox.ready_base_word
+    for index, chunk in enumerate(plan.chunks):
+        caller_stream.wait_event(plan._gmm_events[index])
+        result = results[index]
+        base_row = chunk.packed_base_row
+        if chunk.total_send:
+            torch.index_select(
+                result,
+                0,
+                chunk.order,
+                out=packed[base_row:base_row + chunk.total_send],
+            )
+        if chunk.self_rows:
+            dst = chunk.self_dst_row
+            src = base_row + chunk.self_src_row
+            output[dst:dst + chunk.self_rows].copy_(
+                packed[src:src + chunk.self_rows]
+            )
+        ctrl = plan._mailbox.stage_ctrl(base_stage + index)
+        meta = chunk.descriptors[0]
+        _publish_mailbox_chunk_kernel[(1,)](
+            ctrl,
+            meta,
+            epoch,
+            RANK=rank,
+            R=ranksize,
+            READY_BASE_WORD=prepare_base_word,
+        )
+
+    if work is None:
+        work = plan._mailbox.prelaunch(base_stage, flush_host_queue=False)
+    work.wait(caller_stream)
+    plan._mailbox_calls += 1
+    return output
 
 
 def gmm_alltoallv_ccu(
@@ -182,13 +495,11 @@ def gmm_alltoallv_ccu(
     plan: CcuPlan,
 ) -> torch.Tensor:
     """GMM -> destination-major pack -> direct-to-output CCU AllToAllV."""
-    # Cache the split/unbind views across repeated calls with the same tensors.
-    if plan._cached_recv is not receive_buffer:
-        plan._cached_recv = receive_buffer
-        plan._cached_x_list = list(receive_buffer.split(plan.gemm_sizes, dim=0))
-    if plan._cached_weights is not weights:
-        plan._cached_weights = weights
-        plan._cached_weight_list = list(weights.unbind(0))
+    _ensure_views(plan, receive_buffer, weights)
+    _ensure_buffers(plan, output)
+
+    if len(plan.chunks) > 1:
+        return _run_pipelined(plan, receive_buffer, output)
 
     # 1) Grouped GEMM over local experts.
     local_result = torch_npu.npu_grouped_matmul(
@@ -198,15 +509,8 @@ def gmm_alltoallv_ccu(
         split_item=2,
     )[0]
 
-    # 2) Pack expert-major rows into destination-major order into a persistent
-    #    send buffer (no per-call allocation).
+    # 2) Pack expert-major rows into destination-major order.
     total_send = sum(plan.input_split_sizes)
-    if plan.send_buffer is None or plan.send_buffer.device != output.device:
-        plan.send_buffer = torch.empty(
-            (max(1, total_send), plan.columns),
-            dtype=output.dtype,
-            device=output.device,
-        )
     send_buf = plan.send_buffer
     if total_send:
         torch.index_select(
@@ -219,8 +523,7 @@ def gmm_alltoallv_ccu(
         for desc in plan.descriptors
     ]
 
-    # 4) Copy the local self segment on the caller stream while CCU transmits
-    #    the remote segments.
+    # 4) Copy the local self segment while CCU transmits the remote segments.
     if plan.self_rows:
         dst = plan.self_dst_row
         src = plan.self_src_row

@@ -33,7 +33,10 @@ import triton
 import triton.language as tl
 
 import triton.language.extra.ccu as ccu
-from triton.language.extra.ccu import CcuContext, MAX_CCU_WRITE_BYTES
+from triton.language.extra.ccu import CcuContext, CcuPipelinedMailbox, MAX_CCU_WRITE_BYTES
+
+_PIPELINE_2_CHUNKS_BYTES = 8 * 1024 * 1024
+_PIPELINE_4_CHUNKS_BYTES = 256 * 1024 * 1024
 
 
 def _load_sibling(name: str):
@@ -111,6 +114,43 @@ def _scatter_reduce_kernel(
     )
 
 
+@triton.jit(do_not_specialize=["epoch"])
+def _publish_mailbox_chunk_kernel(
+    ctrl,
+    meta,
+    epoch,
+    RANK: tl.constexpr,
+    R: tl.constexpr,
+    READY_BASE_WORD: tl.constexpr,
+):
+    """Publish this chunk's per-peer CCU put descriptors and wake the mailbox."""
+    for dest in tl.static_range(0, R):
+        if dest != RANK:
+            src_off = tl.load(meta + dest)
+            dst_off = tl.load(meta + R + dest)
+            nbytes = tl.load(meta + 2 * R + dest)
+            ccu.putmem_nbi(
+                ctrl, dst_off, src_off, nbytes, dest, RANK, R, SLOT=0
+            )
+    ccu.commit(ctrl, epoch, READY_BASE_WORD=READY_BASE_WORD, SLOTS=1)
+
+
+@dataclass
+class CombineChunk:
+    """One expert chunk of the mail-box combine pipeline."""
+
+    e0: int
+    e1: int
+    order: torch.Tensor
+    descriptors: tuple[torch.Tensor, ...]
+    total_send: int
+    self_src_row: int
+    self_dst_row: int
+    self_rows: int
+    packed_base_row: int = 0
+    send_buffer: torch.Tensor | None = None
+
+
 @dataclass
 class CombineCcuPlan:
     """Precomputed host / device tables and persistent buffers for one case."""
@@ -127,11 +167,20 @@ class CombineCcuPlan:
     self_src_row: int
     self_dst_row: int
     self_rows: int
+    expert_offsets: tuple[int, ...] = ()
+    chunks: tuple[CombineChunk, ...] = ()
     packed_buffer: torch.Tensor | None = None
     combined_buffer: torch.Tensor | None = None
     _cached_x: torch.Tensor | None = field(default=None, repr=False)
     _cached_x_list: list | None = field(default=None, repr=False)
     _cached_weight_list: list | None = field(default=None, repr=False)
+    _cached_chunk_x_lists: list | None = field(default=None, repr=False)
+    _cached_chunk_weight_lists: list | None = field(default=None, repr=False)
+    _compute_stream: object = field(default=None, repr=False)
+    _start_event: object = field(default=None, repr=False)
+    _gmm_events: list | None = field(default=None, repr=False)
+    _mailbox: object = field(default=None, repr=False)
+    _mailbox_calls: int = field(default=0, repr=False)
 
 
 def build_combine_plan(
@@ -220,6 +269,104 @@ def build_combine_plan(
             .to(device)
         )
 
+    # Build expert chunks for the two-stream compute/communication pipeline.
+    expert_offsets = [0]
+    for count in expert_counts:
+        expert_offsets.append(expert_offsets[-1] + count)
+    local_send_bytes = sum(input_split_sizes) * row_bytes
+    global_bytes_t = torch.tensor([local_send_bytes], dtype=torch.int64, device=device)
+    if dist.is_initialized() and world_size > 1:
+        dist.all_reduce(global_bytes_t, op=dist.ReduceOp.MAX)
+    global_bytes = int(global_bytes_t.item())
+    wanted_chunks = 1
+    if global_bytes >= _PIPELINE_4_CHUNKS_BYTES:
+        wanted_chunks = 4
+    elif global_bytes >= _PIPELINE_2_CHUNKS_BYTES:
+        wanted_chunks = 2
+    num_chunks = min(wanted_chunks, num_local_experts)
+    chunks: list[CombineChunk] = []
+    chunk_packed_base = 0
+    if num_chunks > 1:
+        for chunk_index in range(num_chunks):
+            e0 = chunk_index * num_local_experts // num_chunks
+            e1 = (chunk_index + 1) * num_local_experts // num_chunks
+            chunk_offsets = [0]
+            for le in range(e0, e1):
+                chunk_offsets.append(chunk_offsets[-1] + expert_counts[le])
+            segs = []
+            for dest in range(world_size):
+                for offset_idx, le in enumerate(range(e0, e1)):
+                    source_start = sum(
+                        int(split_matrix[src][le].item()) for src in range(dest)
+                    )
+                    count = int(split_matrix[dest][le].item())
+                    if count:
+                        start = chunk_offsets[offset_idx] + source_start
+                        segs.append(
+                            torch.arange(start, start + count, dtype=torch.int64)
+                        )
+            chunk_order = (
+                torch.cat(segs) if segs else torch.empty(0, dtype=torch.int64)
+            )
+            chunk_splits = [
+                sum(int(split_matrix[dest][le].item()) for le in range(e0, e1))
+                for dest in range(world_size)
+            ]
+            prefix_before_e0 = [
+                sum(int(split_matrix[dest][le].item()) for le in range(e0))
+                for dest in range(world_size)
+            ]
+            chunk_dst_rows = [
+                dst_rows[dest] + prefix_before_e0[dest]
+                for dest in range(world_size)
+            ]
+            chunk_send_offsets = [0]
+            for size in chunk_splits:
+                chunk_send_offsets.append(chunk_send_offsets[-1] + size)
+            if any(size > max_rows_per_wave for size in chunk_splits):
+                chunks = []
+                break
+            src_offs, dst_offs, nbytes = [], [], []
+            for dest in range(world_size):
+                count = chunk_splits[dest]
+                if dest == rank or count == 0:
+                    src_offs.append(0)
+                    dst_offs.append(0)
+                    nbytes.append(0)
+                else:
+                    src_offs.append(
+                        (chunk_packed_base + chunk_send_offsets[dest]) * row_bytes
+                    )
+                    dst_offs.append(chunk_dst_rows[dest] * row_bytes)
+                    nbytes.append(count * row_bytes)
+            desc = (
+                torch.tensor([src_offs, dst_offs, nbytes], dtype=torch.int64)
+                .contiguous()
+                .to(device)
+            )
+            chunks.append(
+                CombineChunk(
+                    e0=e0,
+                    e1=e1,
+                    order=chunk_order.to(device),
+                    descriptors=(desc,),
+                    total_send=sum(chunk_splits),
+                    self_src_row=chunk_send_offsets[rank],
+                    self_dst_row=chunk_dst_rows[rank],
+                    self_rows=chunk_splits[rank],
+                    packed_base_row=chunk_packed_base,
+                )
+            )
+            chunk_packed_base += sum(chunk_splits)
+
+    if dist.is_initialized() and world_size > 1:
+        chunk_flag = torch.tensor(
+            [1 if len(chunks) > 1 else 0], dtype=torch.int64, device=device
+        )
+        dist.all_reduce(chunk_flag, op=dist.ReduceOp.MIN)
+        if int(chunk_flag.item()) == 0:
+            chunks = []
+
     return CombineCcuPlan(
         expert_counts=tuple(expert_counts),
         order=order.to(device),
@@ -233,7 +380,158 @@ def build_combine_plan(
         self_src_row=send_offsets[rank],
         self_dst_row=dst_rows[rank],
         self_rows=input_split_sizes[rank],
+        expert_offsets=tuple(expert_offsets),
+        chunks=tuple(chunks),
     )
+
+
+def _ensure_combine_buffers(plan: CombineCcuPlan, output: torch.Tensor) -> None:
+    if plan.packed_buffer is None or plan.packed_buffer.device != output.device:
+        plan.packed_buffer = torch.empty(
+            (max(1, plan.total_send), plan.columns),
+            dtype=output.dtype,
+            device=output.device,
+        )
+        plan.combined_buffer = torch.empty(
+            (max(1, plan.total_recv), plan.columns),
+            dtype=output.dtype,
+            device=output.device,
+        )
+
+
+def _ensure_combine_views(
+    plan: CombineCcuPlan, weighted_silu_output: torch.Tensor
+) -> None:
+    if plan._cached_x is weighted_silu_output:
+        return
+    plan._cached_x = weighted_silu_output
+    x_list = []
+    weight_list = []
+    for expert, count in enumerate(plan.expert_counts):
+        if count:
+            start = plan.expert_offsets[expert]
+            x_list.append(weighted_silu_output[start:start + count])
+            weight_list.append(plan.weights_t[expert])
+    plan._cached_x_list = x_list
+    plan._cached_weight_list = weight_list
+    chunk_x_lists = []
+    chunk_weight_lists = []
+    for chunk in plan.chunks:
+        xs, ws = [], []
+        for expert in range(chunk.e0, chunk.e1):
+            count = plan.expert_counts[expert]
+            if count:
+                start = plan.expert_offsets[expert]
+                xs.append(weighted_silu_output[start:start + count])
+                ws.append(plan.weights_t[expert])
+        chunk_x_lists.append(xs)
+        chunk_weight_lists.append(ws)
+    plan._cached_chunk_x_lists = chunk_x_lists
+    plan._cached_chunk_weight_lists = chunk_weight_lists
+
+
+def _ensure_combine_streams(plan: CombineCcuPlan) -> None:
+    if plan._compute_stream is not None:
+        return
+    device = torch.device("npu", torch.npu.current_device())
+    plan._compute_stream = torch.npu.Stream(device=device)
+    plan._start_event = torch.npu.Event()
+    plan._gmm_events = [torch.npu.Event() for _ in plan.chunks]
+
+
+def _run_combine_pipeline(
+    plan: CombineCcuPlan,
+    weighted_silu_output: torch.Tensor,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    caller_stream = torch.npu.current_stream()
+    _ensure_combine_streams(plan)
+    compute_stream = plan._compute_stream
+    combined = plan.combined_buffer
+    packed = plan.packed_buffer
+    num_chunks = len(plan.chunks)
+
+    if plan._mailbox is None:
+        plan._mailbox = CcuPipelinedMailbox(
+            CcuContext.get(),
+            packed,
+            combined,
+            num_local_slots=1,
+            num_stages=2 * num_chunks,
+            stages_per_launch=num_chunks,
+            sync_on_start=False,
+            sync_on_complete=True,
+            num_channels=1,
+        )
+
+    call_idx = plan._mailbox_calls
+    base_stage = (call_idx & 1) * num_chunks
+    epoch = call_idx + 1
+    work = None
+    if call_idx > 0:
+        # Sidecar is already compiled; prelaunch it so it spins while the
+        # producers compute and pack this call's chunks.
+        work = plan._mailbox.prelaunch(base_stage, flush_host_queue=False)
+
+    plan._start_event.record(caller_stream)
+    compute_stream.wait_event(plan._start_event)
+
+    # Enqueue all grouped-GEMM chunks on the compute stream.
+    results = []
+    with torch.npu.stream(compute_stream):
+        for index, chunk in enumerate(plan.chunks):
+            xs = plan._cached_chunk_x_lists[index]
+            ws = plan._cached_chunk_weight_lists[index]
+            if len(xs) == 1:
+                result = torch.matmul(xs[0], ws[0])
+            elif xs:
+                result = torch_npu.npu_grouped_matmul(
+                    x=xs, weight=ws, group_type=0, split_item=2
+                )[0]
+            else:
+                result = weighted_silu_output.new_empty((0, plan.columns))
+            results.append(result)
+            plan._gmm_events[index].record(compute_stream)
+
+    # Pack each chunk and publish its mailbox descriptors on the caller stream.
+    ranksize = CcuContext.get().world_size
+    rank = CcuContext.get().rank
+    prepare_base_word = plan._mailbox.ready_base_word
+    for index, chunk in enumerate(plan.chunks):
+        caller_stream.wait_event(plan._gmm_events[index])
+        result = results[index]
+        base_row = chunk.packed_base_row
+        if chunk.total_send:
+            torch.index_select(
+                result,
+                0,
+                chunk.order,
+                out=packed[base_row:base_row + chunk.total_send],
+            )
+        if chunk.self_rows:
+            dst = chunk.self_dst_row
+            src = base_row + chunk.self_src_row
+            combined[dst:dst + chunk.self_rows].copy_(
+                packed[src:src + chunk.self_rows]
+            )
+        ctrl = plan._mailbox.stage_ctrl(base_stage + index)
+        meta = chunk.descriptors[0]
+        _publish_mailbox_chunk_kernel[(1,)](
+            ctrl,
+            meta,
+            epoch,
+            RANK=rank,
+            R=ranksize,
+            READY_BASE_WORD=prepare_base_word,
+        )
+
+    if work is None:
+        # First call: producers may have compiled the publish kernel; prelaunch
+        # afterwards so the sidecar does not spin during compilation.
+        work = plan._mailbox.prelaunch(base_stage, flush_host_queue=False)
+    work.wait(caller_stream)
+    plan._mailbox_calls += 1
+    return combined
 
 
 def launch_combine_ccu(
@@ -245,66 +543,48 @@ def launch_combine_ccu(
     end_idx: int,
 ) -> torch.Tensor:
     """GMM -> source-major pack -> direct-to-combined CCU AllToAll -> reduce."""
-    # Cache the per-expert input/weight views across repeated calls.
-    if plan._cached_x is not weighted_silu_output:
-        plan._cached_x = weighted_silu_output
-        x_list = []
-        offset = 0
-        for count in plan.expert_counts:
-            if count:
-                x_list.append(weighted_silu_output[offset:offset + count])
-            offset += count
-        plan._cached_x_list = x_list
-        plan._cached_weight_list = [
-            plan.weights_t[expert]
-            for expert, count in enumerate(plan.expert_counts)
-            if count
+    _ensure_combine_views(plan, weighted_silu_output)
+    _ensure_combine_buffers(plan, output)
+
+    if len(plan.chunks) > 1:
+        combined = _run_combine_pipeline(plan, weighted_silu_output, output)
+    else:
+        # 1) Grouped GEMM: x @ w[e]^T over the local experts.
+        if plan._cached_x_list:
+            local_result = torch_npu.npu_grouped_matmul(
+                x=plan._cached_x_list,
+                weight=plan._cached_weight_list,
+                group_type=0,
+                split_item=2,
+            )[0]
+        else:
+            local_result = weighted_silu_output.new_empty((0, plan.columns))
+
+        # 2) Source-major pack into a persistent send buffer.
+        packed = plan.packed_buffer
+        combined = plan.combined_buffer
+        if plan.total_send:
+            torch.index_select(
+                local_result, 0, plan.order, out=packed[:plan.total_send]
+            )
+
+        # 3) Zero-AIV CCU AllToAll writing remote chunks directly into combined.
+        works = [
+            ccu.ccu_all_to_all_v_gm(combined, packed, desc, async_op=True)
+            for desc in plan.descriptors
         ]
 
-    # 1) Grouped GEMM: x @ w[e]^T over the local experts.
-    if plan._cached_x_list:
-        local_result = torch_npu.npu_grouped_matmul(
-            x=plan._cached_x_list,
-            weight=plan._cached_weight_list,
-            group_type=0,
-            split_item=2,
-        )[0]
-    else:
-        local_result = weighted_silu_output.new_empty((0, plan.columns))
+        # 4) Copy the local self chunk while CCU transfers the remote chunks.
+        if plan.self_rows:
+            dst = plan.self_dst_row
+            src = plan.self_src_row
+            combined[dst:dst + plan.self_rows].copy_(
+                packed[src:src + plan.self_rows]
+            )
+        if works and works[-1] is not None:
+            works[-1].wait()
 
-    # 2) Source-major pack into a persistent send buffer.
-    hidden = output.shape[1]
-    if plan.packed_buffer is None or plan.packed_buffer.device != output.device:
-        plan.packed_buffer = torch.empty(
-            (max(1, plan.total_send), hidden), dtype=output.dtype, device=output.device
-        )
-        plan.combined_buffer = torch.empty(
-            (max(1, plan.total_recv), hidden),
-            dtype=output.dtype,
-            device=output.device,
-        )
-    packed = plan.packed_buffer
-    combined = plan.combined_buffer
-    if plan.total_send:
-        torch.index_select(local_result, 0, plan.order, out=packed[:plan.total_send])
-
-    # 3) Zero-AIV CCU AllToAll writing remote chunks directly into combined.
-    works = [
-        ccu.ccu_all_to_all_v_gm(combined, packed, desc, async_op=True)
-        for desc in plan.descriptors
-    ]
-
-    # 4) Copy the local self chunk while CCU transfers the remote chunks.
-    if plan.self_rows:
-        dst = plan.self_dst_row
-        src = plan.self_src_row
-        combined[dst:dst + plan.self_rows].copy_(
-            packed[src:src + plan.self_rows]
-        )
-    if works and works[-1] is not None:
-        works[-1].wait()
-
-    # 4) Scatter-reduce topk routes into the token output.
+    # 5) Scatter-reduce topk routes into the token output.
     tokens, topk = scatter_index.shape
     hidden = output.shape[1]
     if tokens > 0:
